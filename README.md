@@ -39,6 +39,10 @@
 
 - `sla_item`：一个实体在一个阶段上的一条计时项。
   唯一约束 `(org_id, site_id, entity_type, entity_id, stage)` 保证同一实体同一阶段只有一条。
+  **`status` 是持久化列**（`String(16) NOT NULL`，默认 `on_time`），取值由 check 约束
+  `ck_sla_item_status` 限定为 `on_time / due_soon / overdue`；建项时按「现在」算一次写入，
+  之后每轮扫描重算并**回写同一行**，所以查表即得当前状态，不必重跑扫描。
+  另建 `ix_sla_item_status_due (status, due_at)` 支持「按状态找快到期的项」。
 - `sla_rule`：时限参数。`limit_workdays` 与 `limit_calendar_days` 二选一（check 约束强制），
   `scope` 为 `default`（全局默认）或 `site`（会所覆盖）。
 - `sla_notification`：已发出的提醒。唯一约束 `(sla_item_id, kind, recipient_id)` 是
@@ -57,7 +61,8 @@ CREATE UNIQUE INDEX uq_sla_rule_default_stage ON sla_rule (org_id, stage)
 
 ## 4. 状态与提醒
 
-状态三档，由「现在」和截止时间直接算出，不依赖上一轮扫描的结果：
+状态三档，由「现在」和截止时间直接算出，不依赖上一轮扫描的结果；算完立刻写回
+`sla_item.status`（同一行就地改写，不新增行），外部查询看到的永远是最近一轮扫描的结果：
 
 | 状态 | 判定 |
 | --- | --- |
@@ -135,16 +140,42 @@ python -m pytest -q
 | `tests/test_scan.py` | 扫描范围、软删除跳过、台账 |
 | `tests/test_migration.py` | 约束与索引真的建在库上 |
 | `tests/test_api.py` | 接口校验与序列化 |
+| `tests/test_sla_item_status.py` | status 落库与回写（直接读库断言，含非法值被 check 拒） |
+| `tests/test_sop_compute_due.py` | S3-SOP compute_due 对接点（假 port 断言调用经过协议） |
 
-运行日志见 `docs/checks/`。
+运行日志见 `docs/checks/`：`pytest-full.log`（全量）、`demo-scan.log`（冻结时间与三轮扫描）、
+`ac-states.log`（同一行 status 的改写过程）、`ac2-reverse.log`（去掉唯一约束即写多行）、
+`alembic-roundtrip.log`（迁移可逆）。
 
 ## 7. 对接点
+
+### 7.1 S3-SOP 的 `compute_due`
+
+需求要求「工作日计算复用 S3-SOP 的 compute_due」，S3-SOP 尚未落地，因此在
+`app/integrations/sop.py` 里先把对接点固定成协议 + 桩：
+
+| 名字 | 角色 |
+| --- | --- |
+| `ComputeDuePort` | 唯一调用契约：`compute_due(*, stage, started_at, limit) -> datetime` |
+| `StubSopComputeDue` | 默认桩，用 `app/calendar_workday.py` 顶替 S3-SOP，口径一致 |
+| `DEFAULT_COMPUTE_DUE` | 全局默认注入点，`app/sla.py` 的 `compute_due_at` 在不传 `port` 时用它 |
+
+建项与扫描只依赖协议：`compute_due_at(..., port=...)` 与 `create_sla_item(..., port=...)`
+都能注入自定义实现。S3-SOP 落地后新增一个实现 `ComputeDuePort` 的类（本地实现或远程客户端），
+在注入点替换即可，扫描、提醒与状态推进代码一行不用改。`tests/test_sop_compute_due.py`
+用假 port 返回固定时刻，断言 `due_at` 确实来自 port 而不是绕过它自己算。
+
+### 7.2 通知与收件人
 
 通知不做真实投递，`app/notifications.py` 里 `NotificationPort` 是唯一入口，当前实现
 `DbNotificationPort` 只把提醒落库。接真实 IM / 短信时新增一个实现类替换即可，扫描逻辑不用改。
 负责人和会所主管的取值同理，`RecipientDirectory` 目前是 `StubRecipientDirectory`，
 用 `uuid5` 从实体维度派生稳定 id——稳定是去重的前提，同一个计时项每次扫描必须算出同一个
 `recipient_id`，否则唯一约束形同虚设。真实部署换成查组织架构的实现。
+
+`StubRecipientDirectory` 只是本地桩：`uuid5` 只在桩内部用于稳定去重，派生结果不对外暴露、
+不代表任何真实用户 id，也不参与鉴权。真实部署必须替换为查组织架构的 `RecipientDirectory`
+实现（返回真实的负责人 / 会所主管 id），否则提醒不会落到真人身上。
 
 ## 8. 取舍与已知边界
 

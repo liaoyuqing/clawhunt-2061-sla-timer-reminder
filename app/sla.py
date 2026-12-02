@@ -8,6 +8,10 @@
 
 所有时间计算都先把入参换算到业务时区，再按墙上时间做工作日运算，
 避免 timestamptz 被驱动按 UTC 返回后把 09:00 当成 01:00。
+
+截止时间的实际计算交给 S3-SOP 的 compute_due 对接点（app/integrations/sop.py）：
+`compute_due_at` 只校验阶段，然后把参数转给 `ComputeDuePort`，默认实现是本地桩
+`StubSopComputeDue`。S3-SOP 落地后换 port 实现即可，建项与扫描代码不用改。
 """
 from __future__ import annotations
 
@@ -18,7 +22,8 @@ from datetime import datetime, tzinfo
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from .calendar_workday import add_calendar_days, add_workdays, subtract_working_hours
+from .calendar_workday import add_workdays, subtract_working_hours
+from .integrations.sop import DEFAULT_COMPUTE_DUE, ComputeDuePort
 from .constants import (
     BUILTIN_DEFAULT_LIMITS,
     DUE_SOON_WORKING_HOURS,
@@ -118,19 +123,24 @@ def resolve_limit(
     )
 
 
-def compute_due_at(*, stage: str, started_at: datetime, limit: Limit) -> datetime:
-    """由计时起点与时限算出截止时间。
+def compute_due_at(
+    *,
+    stage: str,
+    started_at: datetime,
+    limit: Limit,
+    port: ComputeDuePort | None = None,
+) -> datetime:
+    """由计时起点与时限算出截止时间，实际计算走 S3-SOP 的 compute_due 对接点。
 
-    工作日类时限走 add_workdays（保留时分秒、周末顺延）；自然日类时限走 add_calendar_days。
-    第五阶段「成交记录」是 30 个自然日，走第二个分支——这是本单最容易混淆的一点。
+    这里的职责只剩「校验阶段」和「选 port」：默认注入 `StubSopComputeDue`，
+    测试可以传入任何实现 ComputeDuePort 的假 port，断言调用确实经过协议。
+    工作日类时限由 port 走 add_workdays（保留时分秒、周末顺延），自然日类走
+    add_calendar_days——第五阶段「成交记录」是 30 个自然日，走第二个分支。
     """
     if stage not in STAGES:
         raise SlaError(f"未知阶段 {stage}")
-    if limit.workdays is not None:
-        return add_workdays(started_at, limit.workdays)
-    if limit.calendar_days is not None:
-        return add_calendar_days(started_at, limit.calendar_days)
-    raise SlaError(f"阶段 {stage} 的时限既没有 workdays 也没有 calendar_days")
+    resolver: ComputeDuePort = port or DEFAULT_COMPUTE_DUE
+    return resolver.compute_due(stage=stage, started_at=started_at, limit=limit)
 
 
 def create_sla_item(
@@ -143,8 +153,14 @@ def create_sla_item(
     stage: str,
     started_at: datetime,
     actor: str | None = None,
+    port: ComputeDuePort | None = None,
+    now: datetime | None = None,
 ) -> SlaItem:
-    """建一条计时项；同一实体同一阶段重复创建会被唯一约束拦下。"""
+    """建一条计时项；同一实体同一阶段重复创建会被唯一约束拦下。
+
+    `port` 透传给 compute_due_at，测试可以塞假 port 断言对接点被调用；
+    `now` 用来在建项时算一次状态（新项一律 on_time，但仍按传入时刻算，避免读系统时钟）。
+    """
     expected_entity = STAGE_ENTITY_TYPES.get(stage)
     if expected_entity is None:
         raise SlaError(f"未知阶段 {stage}")
@@ -152,7 +168,8 @@ def create_sla_item(
         raise SlaError(f"阶段 {stage} 只接受实体类型 {expected_entity}，收到 {entity_type}")
 
     resolved = resolve_limit(session, org_id=org_id, site_id=site_id, stage=stage)
-    due_at = compute_due_at(stage=stage, started_at=started_at, limit=resolved.limit)
+    due_at = compute_due_at(stage=stage, started_at=started_at, limit=resolved.limit, port=port)
+    created_status = classify_status(due_at=due_at, now=now if now is not None else started_at)
     item = SlaItem(
         org_id=org_id,
         site_id=site_id,
@@ -161,7 +178,7 @@ def create_sla_item(
         stage=stage,
         started_at=started_at,
         due_at=due_at,
-        status=STATUS_ON_TIME,
+        status=created_status,
         level=resolved.level,
         created_by=actor,
     )
