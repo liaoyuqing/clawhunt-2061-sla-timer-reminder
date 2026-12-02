@@ -1,0 +1,13 @@
+=== 1/3 downgrade base ===
+exit=0
+=== upgrade head ===
+exit=0
+=== 2/3 downgrade base ===
+exit=0
+=== upgrade head ===
+exit=0
+=== 3/3 downgrade base ===
+exit=0
+=== upgrade head ===
+exit=0
+RESULT: OK
